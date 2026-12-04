@@ -5,7 +5,7 @@ import os
 import signal
 import sys
 
-from relay import Job, log_print
+from relay import Job, describe, log_print
 
 
 current_queue = None
@@ -36,7 +36,7 @@ def cancel_jenkins_job(signum, frame):
     try:
       current_queue.cancel()
     except Exception as e:
-      log_print(f"Jenkins cancellation failed: {e}")
+      log_print(f"Jenkins cancellation failed: {describe(e)}")
 
   sys.exit(128 + signum)
 
@@ -55,12 +55,12 @@ try:
   current_queue = q
   log_print(f"Started {q.build.name}.")
 except Exception as e:
-  error(f"Job {jobname} trigger failed")
+  error(f"Job {jobname} trigger failed: {describe(e)}")
 
 try:
   status = q.join()
 except Exception as e:
-  error(f"Job {jobname} status request failed")
+  error(f"Job {jobname} status request failed: {describe(e)}")
 finally:
   current_queue = None
 
@@ -72,7 +72,7 @@ try:
 except FileNotFoundError as e:
   error("Artifact results.json is not found")
 except Exception as e:
-  error("Artifact results.json request failed")
+  error(f"Artifact results.json request failed: {describe(e)}")
 
 try:
   results = results.decode("utf-8")
