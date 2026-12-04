@@ -13,16 +13,37 @@ except ModuleNotFoundError:
     sys.path.append(usp)
 
 from jenkinsapi.jenkins import Jenkins
-from jenkinsapi.custom_exceptions import UnknownJob
+from jenkinsapi.custom_exceptions import JenkinsAPIException, UnknownJob
 from requests.exceptions import RequestException
 
 JENKINS_URL = os.environ.get("JENKINS_URL")
 CI_TOKEN = os.environ.get("CI_TOKEN")
 
+# Errors that can pass when the build is read again: network and HTTP errors,
+# and a page jenkinsapi cannot parse, which Jenkins can answer while a build
+# starts or completes.
+TRANSIENT_ERRORS = (RequestException, JenkinsAPIException)
+
 # Only the actual result should be passed to stdout for further analysis.
 # All logs should be written to the stderr
 def log_print(message):
   print(message, file=sys.stderr, flush=True)
+
+# Exception text for logs and error descriptions. jenkinsapi puts the whole
+# response into some messages (e.g. "Cannot parse <html page>"), so the text is
+# put on one line and shortened.
+def describe(e, limit=500):
+  text = " ".join(str(e).split()) or type(e).__name__
+  if len(text) > limit:
+    text = text[:limit] + "..."
+  return text
+
+# A warning annotation shown on the Actions run summary, so that retries can be
+# found without reading the log. The runner reads workflow commands from stderr
+# too, which keeps stdout for the result.
+def warning(title, message):
+  message = message.replace("%", "%25")
+  log_print(f"::warning title={title}::{message}")
 
 def fatal(e):
   log_print(f"FATAL: {e}")
@@ -54,21 +75,45 @@ class Job:
         if var.startswith("GITHUB_")
     })
 
-    q.block_until_building()
-    return Job.Queue(q)
+    queue = Job.Queue(q)
+    # Wait until the build starts and read it.
+    queue.build
+    return queue
 
   class Queue:
     def __init__(self, q):
       self.q = q
       self._build = None
 
+    # Waits until the build starts and reads it. block_until_building() itself
+    # waits through HTTP errors without a limit, so only the other transient
+    # errors reach the retry here.
     @property
     def build(self):
       if not self._build:
-        self._build = self.q.get_build()
+        try:
+          self._build = self.retry(
+            "Reading Jenkins build",
+            self.q.block_until_building,
+            TRANSIENT_ERRORS
+          )
+        except Exception as e:
+          raise RuntimeError(
+            f"{describe(e, 200)}. The Jenkins build may still be running, "
+            f"check {self.url()}"
+          ) from e
+
         export_build_number(self._build)
 
       return self._build
+
+    # The build URL once the queue item has left the queue, else the queue
+    # item URL.
+    def url(self):
+      try:
+        return self.q._data["executable"]["url"]
+      except (AttributeError, KeyError, TypeError):
+        return self.q.baseurl
 
     def cancel(self):
       try:
@@ -80,7 +125,7 @@ class Job:
         log_print(f"Failed to stop Jenkins build: {e}")
         raise
 
-    def retry(self, description, callback):
+    def retry(self, description, callback, errors=RequestException):
       for attempt in range(5):
         try:
           log_print(
@@ -88,19 +133,27 @@ class Job:
             f"(attempt {attempt + 1}/5)"
           )
           return callback()
-        except RequestException as e:
-          log_print(f"{description} failed: {e}")
-
+        except errors as e:
           if attempt == 4:
+            log_print(f"{description} failed: {describe(e)}")
             raise
 
+          warning(
+            "Jenkins request retried",
+            f"{description} failed (attempt {attempt + 1}/5), "
+            f"retrying: {describe(e)}"
+          )
           time.sleep(10)
 
     def join(self):
-      log_print("Waiting for Jenkins build completion")
-
       build = self.build
-      build.block_until_complete()
+
+      # Waiting again continues where the failed attempt stopped.
+      self.retry(
+        "Waiting for Jenkins build completion",
+        build.block_until_complete,
+        TRANSIENT_ERRORS
+      )
 
       log_print(f"Build completed: {build.name}")
 
@@ -110,7 +163,8 @@ class Job:
 
       return self.retry(
         "Reading Jenkins status",
-        get_status
+        get_status,
+        TRANSIENT_ERRORS
       )
 
     def get_artifact(self, name):
