@@ -20,7 +20,9 @@ Environment:
 The diagnostics in the clang-tidy output of "review" are posted in one
 review, each on its line. GitHub rejects a whole review if one comment is
 on a line outside the diff, so those diagnostics are listed in the review
-body instead.
+body instead. The changed files that were not analyzed, from the
+"not_analyzed" field, are listed in the review body too, since the
+clang-tidy output that the review body replaces does not show them.
 
 Re-runs do not pile up threads. A diagnostic is identified by its first
 line, such as "warning: use nullptr [modernize-use-nullptr]", and where it
@@ -28,15 +30,17 @@ is, leaving out source excerpts and notes, which can change while the
 warning does not. Hidden markers carry a hash of it, and on each run:
 - a diagnostic that already has a thread at its current line, resolved or
   not, is not posted again,
-- a diagnostic outside the diff that an earlier review listed is not
-  listed again,
+- a diagnostic outside the diff, or a file not analyzed for the same
+  reason, that an earlier review listed is not listed again,
 - unresolved threads whose diagnostic is gone, or whose line is outdated,
   are resolved, and
 - no review is posted when there is nothing new.
 
 The result is posted as a single PR comment instead when the number of
 diagnostics is unknown or zero, when the parsed count does not match it,
-or when a request to read or post the review fails.
+or when a request to read or post the review fails. The comment lists
+the files not analyzed too, and says that no issues were found only when
+there are none.
 """
 
 import hashlib
@@ -50,6 +54,8 @@ import sys
 AUTHORS = ("github-actions", "github-actions[bot]")
 LINE_MARKER = re.compile(r"^<!-- clang-tidy:([0-9a-f]+) -->")
 OUTSIDE_MARKER = re.compile(r"<!-- clang-tidy-outside:([0-9a-f]+) -->")
+NOT_ANALYZED_MARKER = re.compile(
+  r"<!-- clang-tidy-not-analyzed:([0-9a-f]+) -->")
 BLOCK = re.compile(r"^```text\n(.*?)^```", re.MULTILINE | re.DOTALL)
 DIAGNOSTIC = re.compile(
   r"^(?P<path>[^\s:][^:]*):(?P<line>\d+):\d+: "
@@ -125,6 +131,10 @@ def parse_diagnostics(review, expected):
   return diagnostics
 
 
+def not_analyzed_item(f):
+  return f"`{f['file']}`: {f['reason']}"
+
+
 def commentable_lines(patch):
   """Returns the new-side lines of a patch that can be commented on."""
   lines = set()
@@ -141,11 +151,14 @@ def commentable_lines(patch):
   return lines
 
 
-def plan(diagnostics, files, threads, reviews, header, head_sha):
+def plan(diagnostics, not_analyzed, files, threads, reviews, header,
+         head_sha):
   """Returns the review to post, or None, and the threads to resolve.
 
-  files maps each PR file to its commentable lines. threads and reviews
-  are the review threads and reviews of the PR, from earlier runs or not.
+  not_analyzed is the list of {file, reason} of the changed files that
+  were not analyzed. files maps each PR file to its commentable lines.
+  threads and reviews are the review threads and reviews of the PR, from
+  earlier runs or not.
   """
   # Threads of earlier runs, keyed by their path, their current line (None
   # once outdated, as GitHub cannot map it any more) and the diagnostic
@@ -158,11 +171,23 @@ def plan(diagnostics, files, threads, reviews, header, head_sha):
       key = (thread["path"], thread["line"], match.group(1))
       earlier.setdefault(key, []).append(thread)
 
-  # Diagnostics outside the diff listed by earlier runs.
+  # Diagnostics outside the diff and files not analyzed, listed by earlier
+  # runs.
   listed = set()
+  listed_not_analyzed = set()
   for review in reviews:
     if review["author"] in AUTHORS:
       listed.update(OUTSIDE_MARKER.findall(review["body"] or ""))
+      listed_not_analyzed.update(
+        NOT_ANALYZED_MARKER.findall(review["body"] or ""))
+
+  skipped = []
+  for f in not_analyzed:
+    key = digest(f["file"], f["reason"])
+    if key not in listed_not_analyzed:
+      skipped.append(f"- <!-- clang-tidy-not-analyzed:{key} -->"
+                     + not_analyzed_item(f))
+    listed_not_analyzed.add(key)
 
   reported = set()
   comments = []
@@ -186,12 +211,14 @@ def plan(diagnostics, files, threads, reviews, header, head_sha):
   resolve = [t["id"] for key, same in earlier.items() if key not in reported
              for t in same if not t["isResolved"]]
 
-  # Nothing is posted when every diagnostic is already reported, or when
-  # there are none.
-  if not comments and not outside:
+  # Nothing is posted when every diagnostic and file not analyzed is
+  # already reported, or when there are none.
+  if not comments and not outside and not skipped:
     return None, resolve
 
   body = header
+  if skipped:
+    body += "\n\nNot analyzed:\n\n" + "\n".join(skipped)
   if outside:
     body += "\n\nOutside the diff:\n\n" + "\n\n".join(outside)
   return {"commit_id": head_sha, "event": "COMMENT", "body": body,
@@ -218,12 +245,17 @@ def post_review(repo, number, head_sha, header, result):
             " body: .comments.nodes[0].body,"
             " author: .comments.nodes[0].author.login}")
 
-  review, resolve = plan(diagnostics, files, threads, reviews, header,
-                         head_sha)
+  # Results of older Jenkins jobs have no "not_analyzed". Without
+  # diagnostics, the PR comment that follows lists the files not analyzed,
+  # so the review leaves them out.
+  not_analyzed = (result.get("not_analyzed") or []) if diagnostics else []
+
+  review, resolve = plan(diagnostics, not_analyzed, files, threads, reviews,
+                         header, head_sha)
   if review:
     gh("api", "--method", "POST", f"repos/{repo}/pulls/{number}/reviews",
        "--input", "-", input=json.dumps(review))
-    print(f"Posted {len(review['comments'])} review comments.")
+    print(f"Posted a review with {len(review['comments'])} comments.")
   else:
     print("No new diagnostics to post.")
 
@@ -242,10 +274,19 @@ def post_review(repo, number, head_sha, header, result):
 
 def post_comment(repo, number, header, result):
   review = result.get("review")
+  not_analyzed = result.get("not_analyzed") or []
+  # Without diagnostics, the header says that no issues were found at all.
+  if not_analyzed and str(result.get("diagnostics")) == "0":
+    header = "clang-tidy found no issues in the files it analyzed."
   if review:
     # The review is Markdown with its own code block; wrapping it in
-    # another one would break the rendering.
+    # another one would break the rendering. It lists the files not
+    # analyzed itself.
     body = f"{header}\n\n{review}\n"
+  elif not_analyzed:
+    body = ("clang-tidy found no issues in the files it analyzed.\n\n"
+            "Not analyzed:\n\n"
+            + "".join(f"- {not_analyzed_item(f)}\n" for f in not_analyzed))
   else:
     body = "clang-tidy check completed successfully. No issues found.\n"
   gh("pr", "comment", number, "--repo", repo, "--body-file", "-",
