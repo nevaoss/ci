@@ -87,6 +87,12 @@ runs:
         esac
         TARGET_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
+        # The run title has the Actions run number, so show the Jenkins build
+        # number in the job summary as well.
+        if [[ "${STATE}" != pending ]]; then
+          echo "\`${CONTEXT}: ${DESC}\`" >> "${GITHUB_STEP_SUMMARY}" || true
+        fi
+
         if [[ -z "${SHA}" ]]; then
           echo "::warning title=Commit status not posted::No commit to attach ${CONTEXT} to."
           exit 0
